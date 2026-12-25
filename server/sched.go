@@ -612,11 +612,15 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			var batchMemory uint64
 			launchOpts.NumBatch, batchMemory = llm.LlamaServerBatch(f, req.opts)
 
-			// Let llama-server fit the context alongside any resident model.
-			predictedForLoad := minVRAM + batchMemory
-
 			// Evict before spawning if the model would leave less than 20% free.
 			if requireFull && !explicitPartialGPUOffload(launchOpts, f) && len(s.loaded) > 0 && len(loadGpus) > 0 {
+				// Prefer the new chat's full context over keeping another chat loaded.
+				// Let llama-server fit alongside embedding models between searches.
+				predictedCtx, predictedForLoad := minCtx, minVRAM
+				if fitContext && s.chatModelLoadedLocked() {
+					predictedCtx, predictedForLoad = maxCtx, maxVRAM
+				}
+				predictedForLoad += batchMemory
 				evict := predictedForLoad > freeMemory*80/100
 				// Pooled free memory has to cover llama-server's 1 GiB target on each GPU.
 				if fitContext && len(loadGpus) > 1 {
@@ -625,7 +629,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 				slog.Info("checking room alongside loaded models",
 					"evict", evict,
 					"predicted", format.HumanBytes2(predictedForLoad),
-					"predicted_num_ctx", minCtx,
+					"predicted_num_ctx", predictedCtx,
 					"num_batch", launchOpts.NumBatch,
 					"available", format.HumanBytes2(freeMemory),
 					"gpu_free", format.HumanBytes2(gpuFreeMemory),
@@ -639,7 +643,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 
 			if req.numCtxAuto && len(loadGpus) > 0 {
 				var canFit bool
-				loadGpus, canFit = limitFit(loadGpus, predictedForLoad, freeMemory, systemLimited)
+				loadGpus, canFit = limitFit(loadGpus, minVRAM+batchMemory, freeMemory, systemLimited)
 				fitContext = fitContext && canFit
 			}
 
@@ -860,6 +864,15 @@ func limitFit(gpus []ml.DeviceInfo, predicted, available uint64, systemLimited b
 		}
 	}
 	return gpus, true
+}
+
+func (s *Scheduler) chatModelLoadedLocked() bool {
+	for _, r := range s.loaded {
+		if m := r.model.Load(); m != nil && m.CheckCapabilities(model.CapabilityCompletion) == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func explicitPartialGPUOffload(opts api.Options, f *gguf.Model) bool {
