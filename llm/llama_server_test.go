@@ -1431,6 +1431,17 @@ func TestLlamaServerPreservedTokens(t *testing.T) {
 	}
 }
 
+func TestFittedContextIgnoresInheritedContextSize(t *testing.T) {
+	t.Setenv("LLAMA_ARG_CTX_SIZE", "4096")
+	cmd := exec.Command("llama-server", "--fit-ctx", "16384")
+	SetupLlamaServerCommandEnv(cmd, cmd.Path, nil, nil)
+	for _, entry := range cmd.Env {
+		if key, _, _ := strings.Cut(entry, "="); strings.EqualFold(key, "LLAMA_ARG_CTX_SIZE") {
+			t.Fatalf("inherited fixed context overrides the tool minimum: %s", entry)
+		}
+	}
+}
+
 func TestSetupLlamaServerCommandEnv(t *testing.T) {
 	exeDir := t.TempDir()
 	exe := filepath.Join(exeDir, "llama-server")

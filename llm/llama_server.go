@@ -593,6 +593,13 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 // paths and GPU backend selection.
 func SetupLlamaServerCommandEnv(cmd *exec.Cmd, exe string, gpuLibs []string, extraEnvs map[string]string) {
 	cmd.Env = os.Environ()
+	if slices.Contains(cmd.Args, "--fit-ctx") {
+		// A fixed context from the environment disables fitting, even below the minimum.
+		cmd.Env = slices.DeleteFunc(cmd.Env, func(entry string) bool {
+			key, _, _ := strings.Cut(entry, "=")
+			return strings.EqualFold(key, "LLAMA_ARG_CTX_SIZE")
+		})
+	}
 
 	envUpdates := make(map[string]string, len(extraEnvs)+2)
 	maps.Copy(envUpdates, extraEnvs)

@@ -42,6 +42,10 @@ type LlmRequest struct {
 	// evict-all-and-retry. Prevents infinite retry on persistent load failures.
 	oomRetryAttempted bool
 
+	// A short fit can retry once with more GPU memory and fitting still enabled.
+	fitRetryAttempted bool
+	evict             *runnerRef
+
 	// numCtxAuto is true when no request, model or environment setting chose
 	// NumCtx. For llama-server it is then the minimum context to fit.
 	numCtxAuto bool
@@ -386,7 +390,10 @@ func (s *Scheduler) processPending(ctx context.Context) {
 						continue
 					}
 
-					runnerToExpire = s.findRunnerToUnload()
+					runnerToExpire = pending.evict
+					if runnerToExpire == nil {
+						runnerToExpire = s.findRunnerToUnload()
+					}
 				}
 
 				if runnerToExpire == nil {
@@ -584,6 +591,8 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 	loadGpus := gpus
 	var launchOpts api.Options
 	var fitContext bool
+	var residents, chats []*runnerRef
+	req.evict = nil
 
 	if llama == nil {
 		var err error
@@ -612,18 +621,21 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			var batchMemory uint64
 			launchOpts.NumBatch, batchMemory = llm.LlamaServerBatch(f, req.opts)
 
-			// Evict before spawning if the model would leave less than 20% free.
-			if requireFull && !explicitPartialGPUOffload(launchOpts, f) && len(s.loaded) > 0 && len(loadGpus) > 0 {
+			if requireFull && !explicitPartialGPUOffload(launchOpts, f) && len(loadGpus) > 0 {
+				residents, chats = s.residentsForLoadLocked(loadGpus)
+				requireFull = len(residents) > 0
+			}
+			if len(residents) > 0 {
 				// Prefer the new chat's full context over keeping another chat loaded.
 				// Let llama-server fit alongside embedding models between searches.
-				predictedCtx, predictedForLoad := minCtx, minVRAM
-				if fitContext && s.chatModelLoadedLocked() {
-					predictedCtx, predictedForLoad = maxCtx, maxVRAM
+				predictedCtx, predictedForLoad, candidates := minCtx, minVRAM, residents
+				if fitContext && len(chats) > 0 {
+					predictedCtx, predictedForLoad, candidates = maxCtx, maxVRAM, chats
 				}
 				predictedForLoad += batchMemory
 				evict := predictedForLoad > freeMemory*80/100
-				// Pooled free memory has to cover llama-server's 1 GiB target on each GPU.
-				if fitContext && len(loadGpus) > 1 {
+				// Leave llama-server's 1 GiB per GPU when budgeting for full context.
+				if fitContext && (len(chats) > 0 || len(loadGpus) > 1) {
 					evict = evict || predictedForLoad+uint64(len(loadGpus))*format.GibiByte > freeMemory
 				}
 				slog.Info("checking room alongside loaded models",
@@ -637,6 +649,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 					"system_limited", systemLimited)
 				if evict {
 					s.loadedMu.Unlock()
+					req.evict = pickRunnerToUnload(candidates, false)
 					return true
 				}
 			}
@@ -704,6 +717,18 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 	}
 
 	gpuIDs, err := llama.Load(req.ctx, systemInfo, loadGpus, requireFull)
+	// The estimate can be low even when all layers are on the GPU.
+	if err == nil && fitContext && !req.fitRetryAttempted && len(chats) > 0 {
+		fitted := llama.ContextLength()
+		if fitted > 0 && fitted < modelTrainContext(f) {
+			req.evict = pickRunnerToUnload(chats, true)
+		}
+		if req.evict != nil {
+			slog.Info("retrying short fit after evicting idle chat", "num_ctx", fitted, "max_ctx", modelTrainContext(f))
+			req.fitRetryAttempted = true
+			err = llm.ErrLoadRequiredFull
+		}
+	}
 	if err != nil {
 		if errors.Is(err, llm.ErrLoadRequiredFull) {
 			// A fitted llama-server has already committed to its placement.
@@ -716,6 +741,9 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 				slog.Info("model is too large for system memory", "requireFull", requireFull)
 				req.errCh <- err
 				return false
+			}
+			if req.evict == nil && len(residents) > 0 {
+				req.evict = pickRunnerToUnload(residents, false)
 			}
 			return true
 		}
@@ -866,13 +894,20 @@ func limitFit(gpus []ml.DeviceInfo, predicted, available uint64, systemLimited b
 	return gpus, true
 }
 
-func (s *Scheduler) chatModelLoadedLocked() bool {
+// Only runners on the selected devices can free discrete GPU memory.
+func (s *Scheduler) residentsForLoadLocked(gpus []ml.DeviceInfo) (residents, chats []*runnerRef) {
 	for _, r := range s.loaded {
+		if len(r.gpus) > 0 && !slices.ContainsFunc(gpus, func(g ml.DeviceInfo) bool {
+			return g.Integrated || slices.Contains(r.gpus, g.DeviceID)
+		}) {
+			continue
+		}
+		residents = append(residents, r)
 		if m := r.model.Load(); m != nil && m.CheckCapabilities(model.CapabilityCompletion) == nil {
-			return true
+			chats = append(chats, r)
 		}
 	}
-	return false
+	return residents, chats
 }
 
 func explicitPartialGPUOffload(opts api.Options, f *gguf.Model) bool {
@@ -888,7 +923,8 @@ func effectiveLlamaServerContext(numCtx int, f *gguf.Model, numParallel int) int
 }
 
 func (req *LlmRequest) applyAutomaticGenerationBatch(completion bool, effectiveCtx int, flashAttention ml.FlashAttentionType, gpus []ml.DeviceInfo) {
-	if !completion || !req.numBatchAuto {
+	// Preserve the first launch's batch cap when retrying at the minimum context.
+	if !completion || !req.numBatchAuto || req.oomRetryAttempted {
 		return
 	}
 
@@ -1000,7 +1036,7 @@ func bestSingleGPU(systemInfo ml.SystemInfo, groups [][]ml.DeviceInfo, mainGPU *
 				continue
 			}
 			candidateAvailable, _, _ := availableMemoryForLoad(systemInfo, []ml.DeviceInfo{candidate})
-			if mainGPU == nil && predictedVRAM > candidateAvailable*80/100 {
+			if mainGPU == nil && (predictedVRAM > candidateAvailable*80/100 || predictedVRAM+format.GibiByte > candidateAvailable) {
 				continue
 			}
 			if !ok || betterPlacementGPU(candidate, candidateAvailable, gpu, available) {
@@ -1264,7 +1300,7 @@ type runnerRef struct {
 	llama        llm.LlamaServer
 	pid          int
 	loading      bool          // True only during initial load, then false forever
-	gpus         []ml.DeviceID // Recorded at time of provisioning
+	gpus         []ml.DeviceID // Immutable after provisioning
 	discreteGPUs bool          // True if all devices are discrete GPUs - used to skip VRAM recovery check for iGPUs
 	runner       string
 	vramSize     uint64
@@ -1298,7 +1334,6 @@ func (runner *runnerRef) unload() {
 	}
 	runner.model.Store(nil)
 	runner.Options = nil
-	runner.gpus = nil
 	runner.contextShift = false
 }
 
@@ -1500,9 +1535,13 @@ type ByDurationAndName []*runnerRef
 func (a ByDurationAndName) Len() int      { return len(a) }
 func (a ByDurationAndName) Swap(i, j int) { a[i], a[j] = a[j], a[i] }
 func (a ByDurationAndName) Less(i, j int) bool {
-	// Primary sort by session duration (uint64 to handle negatives)
-	d1 := uint64(a[i].sessionDuration)
-	d2 := uint64(a[j].sessionDuration)
+	// A concurrent request can update its runner's keep-alive.
+	duration := func(r *runnerRef) uint64 {
+		r.refMu.Lock()
+		defer r.refMu.Unlock()
+		return uint64(r.sessionDuration)
+	}
+	d1, d2 := duration(a[i]), duration(a[j])
 	if d1 != d2 {
 		return d1 < d2
 	}
@@ -1609,13 +1648,15 @@ func (s *Scheduler) findRunnerToUnload() *runnerRef {
 		runnerList = append(runnerList, r)
 	}
 	s.loadedMu.Unlock()
+	return pickRunnerToUnload(runnerList, false)
+}
+
+func pickRunnerToUnload(runnerList []*runnerRef, idleOnly bool) *runnerRef {
 	if len(runnerList) == 0 {
 		slog.Debug("no loaded runner to unload")
 		return nil
 	}
 
-	// In the future we can enhance the algorithm to be smarter about picking the optimal runner to unload
-	// e.g., if we have multiple options, will one make room for the request?
 	sort.Sort(ByDurationAndName(runnerList))
 
 	// First try to find a runner that's already idle
@@ -1623,10 +1664,13 @@ func (s *Scheduler) findRunnerToUnload() *runnerRef {
 		runner.refMu.Lock()
 		rc := runner.refCount
 		runner.refMu.Unlock()
-		if rc == 0 {
+		if rc == 0 && (!idleOnly || runner.model.Load() != nil) {
 			slog.Debug("found an idle runner to unload", "runner", runner)
 			return runner
 		}
+	}
+	if idleOnly {
+		return nil
 	}
 	// None appear idle, just wait for the one with the shortest duration
 	slog.Debug("no idle runners, picking the shortest duration", "runner_count", len(runnerList), "runner", runnerList[0])

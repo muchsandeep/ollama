@@ -300,6 +300,8 @@ func TestSchedFitsAutomaticContext(t *testing.T) {
 		{name: "all layers with num_gpu", total: 24, free: 24 * format.GigaByte, gpus: 1, numGPU: 99, wantFit: true},
 		{name: "some layers with num_gpu", total: 24, free: 24 * format.GigaByte, gpus: 1, numGPU: 1},
 		{name: "beside chat model with room for full context", loaded: chat, total: 8, free: 4 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true},
+		// The 2 GiB full-context estimate passes the 80% check, but leaves less than 1 GiB.
+		{name: "make room for single GPU fit target", loaded: chat, total: 8, free: 2688 << 20, gpus: 1, numGPU: -1, wantEvict: true},
 		{name: "evict chat model when only the minimum fits", loaded: chat, total: 8, free: format.GigaByte, gpus: 1, numGPU: -1, wantEvict: true},
 		{name: "keep chat model for an explicit smaller context", loaded: chat, total: 8, free: format.GigaByte, gpus: 1, fixedCtx: 8192, numGPU: -1},
 		{name: "beside chat model without room for full context and per-GPU targets", loaded: chat, total: 12, free: 1536 << 20, gpus: 2, numGPU: -1, wantEvict: true},
@@ -364,6 +366,121 @@ func TestSchedFitsAutomaticContext(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSchedFittedContextBesideAnotherModel(t *testing.T) {
+	t.Setenv("OLLAMA_GPU_OVERHEAD", "0")
+	t.Setenv("OLLAMA_NUM_PARALLEL", "1")
+	t.Setenv("LLAMA_ARG_FIT", "on")
+	gpu := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "CUDA", ID: "0"}, TotalMemory: 8 << 30, FreeMemory: 4 << 30}
+	for _, tt := range []struct {
+		name      string
+		resident  string
+		fitted    int
+		busy      bool
+		wantEvict bool
+	}{
+		{"full context", "completion", 131072, false, false},
+		{"short fit beside idle chat", "completion", 58368, false, true},
+		{"short fit beside busy chat", "completion", 58368, true, false},
+		{"short fit beside embedding", "embedding", 58368, false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := InitScheduler(t.Context())
+			prior := &Model{Config: model.ConfigV2{Capabilities: []string{tt.resident}}}
+			s.loaded["prior"] = withModel(&runnerRef{gpus: []ml.DeviceID{gpu.DeviceID}}, prior)
+			if tt.busy {
+				s.loaded["prior"].refCount = 1
+			}
+
+			// Preflight expects 2 GiB of KV at full context. Simulate the
+			// smaller window llama-server can report after a successful load.
+			scenario := newScenarioRequestWithContext(t, t.Context(), "next", 0, nil, nil, 131072)
+			defer scenario.ctxDone()
+			scenario.srv.contextLength = tt.fitted
+			s.newServerFn = scenario.newServer
+			req := scenario.req
+			req.opts.NumCtx = 4096
+			req.numCtxAuto, req.numBatchAuto = true, true
+			require.Equal(t, tt.wantEvict, s.load(req, ml.SystemInfo{}, []ml.DeviceInfo{gpu}, true))
+			if tt.wantEvict {
+				require.Same(t, s.loaded["prior"], req.evict)
+				require.True(t, scenario.srv.closeCalled.Load())
+				require.Nil(t, s.activeLoading)
+				require.False(t, req.oomRetryAttempted, "retry should still fit the context")
+
+				// Even if another idle chat remains, retry a successful fit only once.
+				s.loaded["prior"] = withModel(&runnerRef{gpus: []ml.DeviceID{gpu.DeviceID}}, prior)
+				scenario.srv = &mockLlm{contextLength: tt.fitted}
+				require.False(t, s.load(req, ml.SystemInfo{}, []ml.DeviceInfo{gpu}, true))
+				require.False(t, scenario.srv.closeCalled.Load())
+			}
+		})
+	}
+}
+
+func TestSchedPinnedChatOnlyEvictsForSameGPU(t *testing.T) {
+	t.Setenv("OLLAMA_GPU_OVERHEAD", "0")
+	t.Setenv("OLLAMA_NUM_PARALLEL", "1")
+	t.Setenv("OLLAMA_SCHED_SPREAD", "1")
+	t.Setenv("LLAMA_ARG_FIT", "on")
+
+	gpus := []ml.DeviceInfo{
+		{DeviceID: ml.DeviceID{Library: "CUDA", ID: "0"}, TotalMemory: 8 << 30, FreeMemory: 2 << 30},
+		{DeviceID: ml.DeviceID{Library: "CUDA", ID: "1"}, TotalMemory: 8 << 30, FreeMemory: 2 << 30},
+	}
+	for _, sameGPU := range []bool{false, true} {
+		t.Run("same GPU also occupied="+strconv.FormatBool(sameGPU), func(t *testing.T) {
+			s := InitScheduler(t.Context())
+			prior := &Model{Config: model.ConfigV2{Capabilities: []string{"completion"}}}
+			s.loaded["other"] = withModel(&runnerRef{gpus: []ml.DeviceID{gpus[1].DeviceID}}, prior)
+			if sameGPU {
+				s.loaded["same"] = withModel(&runnerRef{gpus: []ml.DeviceID{gpus[0].DeviceID}, sessionDuration: time.Minute}, prior)
+			}
+
+			scenario := newScenarioRequestWithContext(t, t.Context(), "pinned", 0, nil, nil, 131072)
+			defer scenario.ctxDone()
+			s.newServerFn = scenario.newServer
+			req := scenario.req
+			req.opts.NumCtx = 4096
+			req.opts.MainGPU = testIntPtr(0)
+			req.numCtxAuto, req.numBatchAuto = true, true
+
+			evict := s.load(req, ml.SystemInfo{FreeMemory: 32 << 30}, gpus, true)
+			require.Equal(t, sameGPU, evict)
+			require.Same(t, s.loaded["same"], req.evict)
+		})
+	}
+}
+
+func TestSchedOOMRetryKeepsConstrainedCUDABatch(t *testing.T) {
+	t.Setenv("OLLAMA_GPU_OVERHEAD", "0")
+	t.Setenv("OLLAMA_NUM_PARALLEL", "1")
+	t.Setenv("OLLAMA_FLASH_ATTENTION", "0")
+	t.Setenv("LLAMA_ARG_FIT", "on")
+
+	s := InitScheduler(t.Context())
+	scenario := newScenarioRequestWithContext(t, t.Context(), "small-gpu", 0, nil, nil, 131072)
+	defer scenario.ctxDone()
+	req := scenario.req
+	req.opts.NumCtx = 4096
+	req.numCtxAuto, req.numBatchAuto = true, true
+	gpus := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA", ID: "0"}, TotalMemory: 8 << 30, FreeMemory: 6 << 30}}
+
+	var batches []int
+	s.newServerFn = func(_ ml.SystemInfo, _ []ml.DeviceInfo, _ string, _ *gguf.Model, _, _ []string, opts api.Options, _ int, config llm.LlamaServerConfig) (llm.LlamaServer, error) {
+		batches = append(batches, opts.NumBatch)
+		if len(batches) == 1 {
+			require.True(t, config.FitContext)
+			return &mockLlm{loadErr: errors.New("cudaMalloc failed: out of memory")}, nil
+		}
+		require.False(t, config.FitContext)
+		require.Equal(t, 4096, opts.NumCtx)
+		return &mockLlm{contextLength: opts.NumCtx}, nil
+	}
+	require.True(t, s.load(req, ml.SystemInfo{}, gpus, false))
+	require.False(t, s.load(req, ml.SystemInfo{}, gpus, false))
+	require.Equal(t, []int{256, 256}, batches)
 }
 
 func TestSchedRetriesFittedCPUOnlyLoadAfterEviction(t *testing.T) {
@@ -1901,6 +2018,17 @@ func TestSelectLlamaServerPlacement(t *testing.T) {
 		wantSelectedGPUs int
 		wantGPUID        string
 	}{
+		{
+			name:          "keeps both GPUs for the native fit margin",
+			predictedVRAM: 2 << 30,
+			gpus: []ml.DeviceInfo{
+				{DeviceID: ml.DeviceID{ID: "0", Library: "CUDA"}, FreeMemory: 2688 << 20},
+				{DeviceID: ml.DeviceID{ID: "1", Library: "CUDA"}, FreeMemory: 2688 << 20},
+			},
+			opts:             api.DefaultOptions(),
+			wantLibrary:      "CUDA",
+			wantSelectedGPUs: 2,
+		},
 		{
 			name:          "compacts onto largest same-backend GPU",
 			predictedVRAM: 8 * format.GigaByte,
