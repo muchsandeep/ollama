@@ -512,12 +512,14 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 				runner.refMu.Unlock()
 			} else {
 				slog.Debug("starting background wait for VRAM recovery", "runner", runner)
-				runnersSnapshot := make([]ml.FilteredRunnerDiscovery, 0, len(s.loaded))
-				for _, r := range s.loaded {
-					runnersSnapshot = append(runnersSnapshot, r)
+				// Each runner reports only its own allocations. With multiple
+				// runners, measure the device directly on both sides of the unload.
+				var baseline []ml.FilteredRunnerDiscovery
+				if len(s.loaded) == 1 {
+					baseline = []ml.FilteredRunnerDiscovery{runner}
 				}
 				s.loadedMu.Unlock()
-				finished := s.waitForVRAMRecovery(runner, runnersSnapshot)
+				finished := s.waitForVRAMRecovery(runner, baseline)
 				// Keep the runner accounted for until Close finishes, without
 				// blocking requests for other loaded models during shutdown.
 				runner.unload()
@@ -610,20 +612,20 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			var batchMemory uint64
 			launchOpts.NumBatch, batchMemory = llm.LlamaServerBatch(f, req.opts)
 
-			// Load beside another chat model only at the full context.
-			predictedCtx, predictedForLoad := minCtx, minVRAM
-			if fitContext && s.chatModelLoadedLocked() {
-				predictedCtx, predictedForLoad = maxCtx, maxVRAM
-			}
-			predictedForLoad += batchMemory
+			// Let llama-server fit the context alongside any resident model.
+			predictedForLoad := minVRAM + batchMemory
 
 			// Evict before spawning if the model would leave less than 20% free.
 			if requireFull && !explicitPartialGPUOffload(launchOpts, f) && len(s.loaded) > 0 && len(loadGpus) > 0 {
 				evict := predictedForLoad > freeMemory*80/100
+				// Pooled free memory has to cover llama-server's 1 GiB target on each GPU.
+				if fitContext && len(loadGpus) > 1 {
+					evict = evict || predictedForLoad+uint64(len(loadGpus))*format.GibiByte > freeMemory
+				}
 				slog.Info("checking room alongside loaded models",
 					"evict", evict,
 					"predicted", format.HumanBytes2(predictedForLoad),
-					"predicted_num_ctx", predictedCtx,
+					"predicted_num_ctx", minCtx,
 					"num_batch", launchOpts.NumBatch,
 					"available", format.HumanBytes2(freeMemory),
 					"gpu_free", format.HumanBytes2(gpuFreeMemory),
@@ -700,11 +702,14 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 	gpuIDs, err := llama.Load(req.ctx, systemInfo, loadGpus, requireFull)
 	if err != nil {
 		if errors.Is(err, llm.ErrLoadRequiredFull) {
+			// A fitted llama-server has already committed to its placement.
+			if fitContext || !requireFull {
+				s.activeLoading.Close()
+				s.activeLoading = nil
+			}
 			if !requireFull {
 				// No other models loaded, yet we still don't fit, so report an error
 				slog.Info("model is too large for system memory", "requireFull", requireFull)
-				s.activeLoading.Close()
-				s.activeLoading = nil
 				req.errCh <- err
 				return false
 			}
@@ -857,17 +862,6 @@ func limitFit(gpus []ml.DeviceInfo, predicted, available uint64, systemLimited b
 	return gpus, true
 }
 
-// chatModelLoadedLocked ignores embedding models: they are small, and
-// unloading one for every chat would reload it on the next search.
-func (s *Scheduler) chatModelLoadedLocked() bool {
-	for _, r := range s.loaded {
-		if m := r.model.Load(); m != nil && m.CheckCapabilities(model.CapabilityCompletion) == nil {
-			return true
-		}
-	}
-	return false
-}
-
 func explicitPartialGPUOffload(opts api.Options, f *gguf.Model) bool {
 	if opts.NumGPU <= 0 || f == nil {
 		return false
@@ -926,7 +920,8 @@ func availableMemoryForLoad(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo) (ava
 	// allocations from that baseline. Current system free memory is a separate
 	// live measurement that already includes those loaded runners, so use the
 	// smaller value for shared-memory GPUs without discounting discrete VRAM.
-	if systemInfo.FreeMemory > 0 && sharedGPUFree > 0 && systemInfo.FreeMemory < sharedGPUFree {
+	// With a known system size, zero free bytes means memory is exhausted.
+	if (systemInfo.TotalMemory > 0 || systemInfo.FreeMemory > 0) && systemInfo.FreeMemory < sharedGPUFree {
 		return discreteGPUFree + systemInfo.FreeMemory, gpuFree, true
 	}
 
@@ -948,108 +943,58 @@ func selectLlamaServerPlacement(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, 
 			gpus[i].ReserveMemory(overhead)
 		}
 	}
-	launchOpts := opts
 	if len(gpus) <= 1 || opts.NumGPU == 0 {
-		return gpus, launchOpts
+		return gpus, opts
 	}
 
 	groups := ml.ByLibrary(gpus)
 	if len(groups) == 0 {
-		return gpus, launchOpts
+		return gpus, opts
 	}
 
-	if opts.MainGPU != nil {
-		gpu, available, ok := bestExplicitMainGPU(systemInfo, groups, *opts.MainGPU)
-		if !ok {
-			selected := bestGPUGroupByAvailableMemory(systemInfo, groups)
-			slog.Warn("requested main_gpu is outside the selected GPU group; passing value through to llama-server",
-				"main_gpu", *opts.MainGPU,
-				"gpu_count", len(selected))
-			logSelectedGPUGroup(gpus, selected)
-			return selected, launchOpts
-		}
-
-		selected, launchOpts := singleLlamaServerGPUPlacement(gpu, launchOpts)
-		slog.Info("selecting requested single GPU for llama-server model",
-			"requested_main_gpu", *opts.MainGPU,
-			"main_gpu", *launchOpts.MainGPU,
-			"id", gpu.ID,
-			"filter_id", gpu.FilterID,
-			"library", gpu.Library,
-			"name", gpu.Name,
-			"description", gpu.Description,
-			"integrated", gpu.Integrated,
-			"available", format.HumanBytes2(available))
-		logSelectedGPUGroup(gpus, selected)
-		return selected, launchOpts
-	}
-
-	if !envconfig.SchedSpread() && predictedVRAM > 0 {
-		gpu, available, ok := bestSingleGPUFit(systemInfo, groups, predictedVRAM)
+	if opts.MainGPU != nil || (!envconfig.SchedSpread() && predictedVRAM > 0) {
+		gpu, available, ok := bestSingleGPU(systemInfo, groups, opts.MainGPU, predictedVRAM)
 		if ok {
-			selected, launchOpts := singleLlamaServerGPUPlacement(gpu, launchOpts)
-			slog.Info("selecting single GPU for llama-server model",
-				"main_gpu", *launchOpts.MainGPU,
-				"id", gpu.ID,
-				"filter_id", gpu.FilterID,
-				"library", gpu.Library,
-				"name", gpu.Name,
-				"description", gpu.Description,
-				"integrated", gpu.Integrated,
-				"predicted", format.HumanBytes2(predictedVRAM),
-				"available", format.HumanBytes2(available))
+			logger := slog.With("main_gpu", 0, "id", gpu.ID, "filter_id", gpu.FilterID,
+				"library", gpu.Library, "name", gpu.Name, "description", gpu.Description,
+				"integrated", gpu.Integrated, "available", format.HumanBytes2(available))
+			if opts.MainGPU != nil {
+				logger.Info("selecting requested single GPU for llama-server model", "requested_main_gpu", *opts.MainGPU)
+			} else {
+				logger.Info("selecting single GPU for llama-server model", "predicted", format.HumanBytes2(predictedVRAM))
+			}
+			selected := []ml.DeviceInfo{gpu}
 			logSelectedGPUGroup(gpus, selected)
-			return selected, launchOpts
+			opts.MainGPU = new(int) // the selected GPU is the only one visible to llama-server
+			return selected, opts
 		}
 	}
 
 	selected := bestGPUGroupByAvailableMemory(systemInfo, groups)
+	if opts.MainGPU != nil {
+		slog.Warn("requested main_gpu is outside the selected GPU group; passing value through to llama-server",
+			"main_gpu", *opts.MainGPU, "gpu_count", len(selected))
+	}
 	logSelectedGPUGroup(gpus, selected)
-	return selected, launchOpts
+	return selected, opts
 }
 
-func singleLlamaServerGPUPlacement(gpu ml.DeviceInfo, opts api.Options) ([]ml.DeviceInfo, api.Options) {
-	mainGPU := 0
-	opts.MainGPU = &mainGPU
-	return []ml.DeviceInfo{gpu}, opts
-}
-
-func bestExplicitMainGPU(systemInfo ml.SystemInfo, groups [][]ml.DeviceInfo, mainGPU int) (gpu ml.DeviceInfo, available uint64, ok bool) {
-	if mainGPU < 0 {
-		return ml.DeviceInfo{}, 0, false
-	}
-
+// An explicit main_gpu selects that index in each backend, even for partial offload.
+func bestSingleGPU(systemInfo ml.SystemInfo, groups [][]ml.DeviceInfo, mainGPU *int, predictedVRAM uint64) (gpu ml.DeviceInfo, available uint64, ok bool) {
 	for _, group := range groups {
-		if mainGPU >= len(group) {
-			continue
-		}
-		candidate := group[mainGPU]
-		candidateAvailable := availableMemoryForGPU(systemInfo, candidate)
-		if !ok || betterPlacementGPU(candidate, candidateAvailable, gpu, available) {
-			gpu = candidate
-			available = candidateAvailable
-			ok = true
-		}
-	}
-
-	return gpu, available, ok
-}
-
-func bestSingleGPUFit(systemInfo ml.SystemInfo, groups [][]ml.DeviceInfo, predictedVRAM uint64) (gpu ml.DeviceInfo, available uint64, ok bool) {
-	for _, group := range groups {
-		for _, candidate := range group {
-			candidateAvailable := availableMemoryForGPU(systemInfo, candidate)
-			if predictedVRAM > candidateAvailable*80/100 {
+		for i, candidate := range group {
+			if mainGPU != nil && i != *mainGPU {
+				continue
+			}
+			candidateAvailable, _, _ := availableMemoryForLoad(systemInfo, []ml.DeviceInfo{candidate})
+			if mainGPU == nil && predictedVRAM > candidateAvailable*80/100 {
 				continue
 			}
 			if !ok || betterPlacementGPU(candidate, candidateAvailable, gpu, available) {
-				gpu = candidate
-				available = candidateAvailable
-				ok = true
+				gpu, available, ok = candidate, candidateAvailable, true
 			}
 		}
 	}
-
 	return gpu, available, ok
 }
 
@@ -1092,14 +1037,6 @@ func hasDiscreteGPU(gpus []ml.DeviceInfo) bool {
 		}
 	}
 	return false
-}
-
-func availableMemoryForGPU(systemInfo ml.SystemInfo, gpu ml.DeviceInfo) uint64 {
-	if gpu.Integrated && systemInfo.FreeMemory > 0 && systemInfo.FreeMemory < gpu.FreeMemory {
-		return systemInfo.FreeMemory
-	}
-
-	return gpu.FreeMemory
 }
 
 func logSelectedGPUGroup(all, selected []ml.DeviceInfo) {
@@ -1427,26 +1364,34 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri
 // a before and after GPU memory allocation.  The returned channel
 // will be notified when we're done waiting, or have timed out and should
 // proceed anyway
-func (s *Scheduler) waitForVRAMRecovery(runner *runnerRef, runners []ml.FilteredRunnerDiscovery) chan any {
+func (s *Scheduler) waitForVRAMRecovery(runner *runnerRef, baseline []ml.FilteredRunnerDiscovery) chan any {
 	finished := make(chan any, 1)
 
-	// CPU, Metal and iGPUs don't need checking, so no waiting required
-	if len(runner.gpus) == 0 || !runner.discreteGPUs ||
-		(len(runner.gpus) == 1 && runner.gpus[0].Library == "Metal") {
+	// Metal's working set limit is static. System memory can take a moment
+	// to reflect a llama-server exit, especially after a large eviction.
+	metal := len(runner.gpus) == 1 && runner.gpus[0].Library == "Metal"
+	wait := runner.discreteGPUs
+	if metal {
+		wait = runner.runner == manifest.RunnerLlamaCPP && runner.vramSize > 0
+	}
+	if !wait {
 		finished <- struct{}{}
 		slog.Debug("no need to wait for VRAM recovery", "runner", runner)
 		return finished
 	}
 	start := time.Now()
 
-	// Establish a baseline before we unload
-	gpusBefore := s.getGpuFn(context.Background(), runners)
-	var totalMemoryBefore, freeMemoryBefore uint64
-	for _, gpu := range gpusBefore {
-		totalMemoryBefore += gpu.TotalMemory
-		freeMemoryBefore += gpu.FreeMemory
+	freeMemory := func(ctx context.Context, runners []ml.FilteredRunnerDiscovery) uint64 {
+		if metal {
+			return s.getSystemInfoFn().FreeMemory
+		}
+		var free uint64
+		for _, gpu := range s.getGpuFn(ctx, runners) {
+			free += gpu.FreeMemory
+		}
+		return free
 	}
-	totalMemoryNow := totalMemoryBefore
+	freeMemoryBefore := freeMemory(context.Background(), baseline)
 	freeMemoryNow := freeMemoryBefore
 
 	go func() {
@@ -1458,21 +1403,9 @@ func (s *Scheduler) waitForVRAMRecovery(runner *runnerRef, runners []ml.Filtered
 		for {
 			select {
 			case <-ticker.C:
-				// Query GPUs, look for free to go back up
-				gpusNow := s.getGpuFn(ctx, runners)
-				totalMemoryNow = 0
-				freeMemoryNow = 0
-				for _, gpu := range gpusNow {
-					totalMemoryNow += gpu.TotalMemory
-					freeMemoryNow += gpu.FreeMemory
-				}
-				if freeMemoryNow > freeMemoryBefore {
-					logutil.Trace("gpu VRAM convergence", "percent", int(float32(freeMemoryNow-freeMemoryBefore)/float32(runner.vramSize)*100))
-				} else {
-					logutil.Trace("gpu VRAM convergence", "percent", 0)
-				}
+				freeMemoryNow = freeMemory(ctx, nil)
 				// If we're within ~75% of the estimated memory usage recovered, bail out
-				if float32(freeMemoryNow-freeMemoryBefore) > float32(runner.vramSize)*0.75 {
+				if freeMemoryNow > freeMemoryBefore && freeMemoryNow-freeMemoryBefore > runner.vramSize*3/4 {
 					slog.Debug(fmt.Sprintf("gpu VRAM free memory converged after %0.2f seconds", time.Since(start).Seconds()), "free_before", format.HumanBytes2(freeMemoryBefore), "free_now", format.HumanBytes2(freeMemoryNow), "runner", runner)
 					finished <- struct{}{}
 					return

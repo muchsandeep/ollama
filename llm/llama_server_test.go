@@ -2832,6 +2832,31 @@ func TestAppendContextArgs(t *testing.T) {
 	}
 }
 
+func TestFittedLoadRequiresEvictionOnlyForKnownCPUFallback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"status":"ok","default_generation_settings":{"n_ctx":4096}}`)
+	}))
+	defer srv.Close()
+	for _, tt := range []struct {
+		layers string
+		beside bool
+		want   error
+	}{
+		{"0/25", true, ErrLoadRequiredFull},
+		{"0/25", false, nil},
+		{"24/25", true, nil},
+		{"unknown", true, nil},
+	} {
+		s := &llamaServerRunner{port: srv.Listener.Addr().(*net.TCPAddr).Port, cmd: fakeRunningCmd()}
+		s.launch.config.FitContext = true
+		w := &memoryParsingWriter{inner: io.Discard, runner: s}
+		fmt.Fprintf(w, "load_tensors: offloaded %s layers to GPU\n", tt.layers)
+		if _, err := s.Load(t.Context(), ml.SystemInfo{}, nil, tt.beside); !errors.Is(err, tt.want) {
+			t.Errorf("layers %s, beside %t: got %v, want %v", tt.layers, tt.beside, err, tt.want)
+		}
+	}
+}
+
 func TestLoadedContextLength(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"default_generation_settings":{"n_ctx":41216}}`)
@@ -3966,6 +3991,27 @@ func TestGetDeviceInfos(t *testing.T) {
 	expectedFree := uint64((16000 - 3000) * 1024 * 1024)
 	if infos[0].FreeMemory != expectedFree {
 		t.Errorf("FreeMemory = %d, want %d", infos[0].FreeMemory, expectedFree)
+	}
+}
+
+func TestGetDeviceInfosRefreshesIncompleteDraftAccounting(t *testing.T) {
+	s := &llamaServerRunner{
+		gpus:     []ml.DeviceInfo{{Name: "ROCm0"}, {Name: "ROCm1"}},
+		metadata: loadTestGGUF(t, gguftest.KV{"general.architecture": "llama"}),
+	}
+	s.launch.config.DraftModelPath = "draft.gguf"
+	s.memGPU = s.metadata.FileSize() - 1
+	if got := s.GetDeviceInfos(t.Context()); len(got) != 0 {
+		t.Fatalf("expected a device refresh for missing main model weights, got %v", got)
+	}
+	s.memGPU++
+	if got := s.GetDeviceInfos(t.Context()); len(got) != len(s.gpus) {
+		t.Fatalf("expected cached device info for complete accounting, got %v", got)
+	}
+	s.gpus = s.gpus[:1]
+	s.memGPU = 0
+	if got := s.GetDeviceInfos(t.Context()); len(got) != 1 {
+		t.Fatal("single GPU loads should still use the runner")
 	}
 }
 

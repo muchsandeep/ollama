@@ -178,7 +178,7 @@ type llamaServerRunner struct {
 	gpus []ml.DeviceInfo
 
 	metadata      *gguf.Model
-	totalLayers   uint64 // maximum offloadable model layers
+	totalLayers   uint64 // offloadable layers reported by llama-server, zero until known
 	loadStart     time.Time
 	loadActivity  atomic.Int64
 	loadTracking  atomic.Bool
@@ -1180,7 +1180,6 @@ func NewLlamaServerRunner(
 		systemFreeAtLoad: make(map[string]uint64),
 		gpus:             gpus,
 		metadata:         f,
-		totalLayers:      f.KV().BlockCount() + 1,
 		rawEmbeddings:    legacyEmbeddingsWereRaw(f.KV()),
 		sem:              semaphore.NewWeighted(int64(numParallel)),
 		launch:           launch,
@@ -1264,9 +1263,8 @@ func imageTokenServerArgs(modelArch string) []string {
 
 // Load waits for llama-server to finish loading the model. llama-server loads
 // the model at startup and auto-detects GPU layers, so this just waits for
-// health to report ready. The scheduler handles full-fit preflight for
-// llama-server before this point.
-func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, _ bool) ([]ml.DeviceID, error) {
+// health to report ready.
+func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) ([]ml.DeviceID, error) {
 	slog.Info("loading model via llama-server", "model", s.modelPath)
 
 	if err := s.WaitUntilRunning(ctx); err != nil {
@@ -1286,6 +1284,14 @@ func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, 
 	}
 
 	if s.launch.config.FitContext {
+		// The free memory estimate can be stale. If fitting beside another
+		// model put every layer on CPU, make room and fit again.
+		s.memoryMu.RLock()
+		cpuOnly := s.totalLayers > 0 && s.gpuLayers == 0
+		s.memoryMu.RUnlock()
+		if requireFull && cpuOnly {
+			return nil, ErrLoadRequiredFull
+		}
 		if numCtx, err := s.loadedContextLength(ctx); err != nil {
 			slog.Warn("could not read the fitted context length, using the minimum", "num_ctx", s.options.NumCtx, "error", err)
 		} else {
@@ -1385,6 +1391,7 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 	s.memGPU = 0
 	s.memModelFileBacked = 0
 	s.memCPUMappedModel = 0
+	s.totalLayers = 0
 	s.gpuLayers = 0
 	s.gpuLayerOverflow = 0
 	for k := range s.vramByDevice {
@@ -3094,6 +3101,12 @@ func (s *llamaServerRunner) GetDeviceInfos(ctx context.Context) []ml.DeviceInfo 
 	}
 	s.memoryMu.RLock()
 	defer s.memoryMu.RUnlock()
+
+	// Draft buffers can hide the main model's split across GPUs. Refresh
+	// from the devices if the reported allocations don't cover its weights.
+	if len(s.gpus) > 1 && s.launch.config.DraftModelPath != "" && s.memGPU < s.metadata.FileSize() {
+		return nil
+	}
 
 	infos := make([]ml.DeviceInfo, len(s.gpus))
 	for i, gpu := range s.gpus {

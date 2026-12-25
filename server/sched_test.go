@@ -21,6 +21,7 @@ import (
 	"github.com/ollama/ollama/fs/gguf"
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 	"github.com/ollama/ollama/llm"
+	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/types/model"
 )
@@ -299,7 +300,11 @@ func TestSchedFitsAutomaticContext(t *testing.T) {
 		{name: "all layers with num_gpu", total: 24, free: 24 * format.GigaByte, gpus: 1, numGPU: 99, wantFit: true},
 		{name: "some layers with num_gpu", total: 24, free: 24 * format.GigaByte, gpus: 1, numGPU: 1},
 		{name: "beside chat model with room for full context", loaded: chat, total: 8, free: 4 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true},
-		{name: "beside chat model without room for full context", loaded: chat, total: 8, free: 1 * format.GigaByte, gpus: 1, numGPU: -1, wantEvict: true},
+		{name: "beside chat model with room for minimum", loaded: chat, total: 8, free: 1 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true},
+		{name: "beside chat model without room for per-GPU targets", loaded: chat, total: 12, free: 1 << 30, gpus: 2, numGPU: -1, wantEvict: true},
+		{name: "beside chat model with room for per-GPU targets", loaded: chat, total: 12, free: 1536 << 20, gpus: 2, numGPU: -1, wantFit: true},
+		{name: "beside chat model without room for explicit context", loaded: chat, total: 8, free: 1 * format.GigaByte, gpus: 1, fixedCtx: 131072, numGPU: -1, wantEvict: true},
+		{name: "beside chat model without room for minimum", loaded: chat, total: 8, free: 32 << 20, gpus: 1, numGPU: -1, wantEvict: true},
 		{name: "beside embedding model", loaded: embedding, total: 8, free: 1 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true},
 		{name: "explicit logical batch keeps embedding model", loaded: embedding, total: 8, free: 2 << 30, gpus: 1, numGPU: -1, numBatch: 2048, wantFit: true},
 		{name: "shared memory with free ram", total: 8, free: 8 * format.GigaByte, systemFree: 1 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true, wantFree: 800 * format.MegaByte},
@@ -358,6 +363,24 @@ func TestSchedFitsAutomaticContext(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSchedRetriesFittedCPUOnlyLoadAfterEviction(t *testing.T) {
+	t.Setenv("LLAMA_ARG_FIT", "on")
+	s := InitScheduler(t.Context())
+	s.loaded["other"] = &runnerRef{llama: &mockLlm{}}
+	cpu := &mockLlm{loadErr: llm.ErrLoadRequiredFull}
+	s.newServerFn = func(_ ml.SystemInfo, _ []ml.DeviceInfo, _ string, _ *gguf.Model, _, _ []string, _ api.Options, _ int, config llm.LlamaServerConfig) (llm.LlamaServer, error) {
+		require.True(t, config.FitContext)
+		return cpu, nil
+	}
+	req := newScenarioRequestWithContext(t, t.Context(), "new", 0, nil, nil, 131072).req
+	req.opts.NumCtx, req.opts.NumGPU, req.numCtxAuto = 4096, -1, true
+	gpus := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "ROCm"}, FreeMemory: 8 << 30}}
+	require.True(t, s.load(req, ml.SystemInfo{}, gpus, true))
+	require.True(t, cpu.closeCalled.Load())
+	require.Nil(t, s.activeLoading)
+	require.False(t, req.oomRetryAttempted)
 }
 
 func TestSchedVisionContextFloor(t *testing.T) {
@@ -1728,12 +1751,24 @@ func TestSchedLlamaServerPredictionUsesTotalParallelContext(t *testing.T) {
 func TestAvailableMemoryForLoadUsesWorstSharedMemoryMeasurement(t *testing.T) {
 	tests := []struct {
 		name              string
+		systemTotal       uint64
 		systemFree        uint64
 		gpus              []ml.DeviceInfo
 		wantAvailable     uint64
 		wantGPUFree       uint64
 		wantSystemLimited bool
 	}{
+		{
+			name:        "zero free RAM on a known system",
+			systemTotal: 32 << 30,
+			gpus: []ml.DeviceInfo{{
+				DeviceID:   ml.DeviceID{Library: "Metal"},
+				Integrated: true,
+				FreeMemory: 22 << 30,
+			}},
+			wantGPUFree:       22 << 30,
+			wantSystemLimited: true,
+		},
 		{
 			name:       "integrated metal uses lower system free",
 			systemFree: 80 * format.GigaByte,
@@ -1811,12 +1846,44 @@ func TestAvailableMemoryForLoadUsesWorstSharedMemoryMeasurement(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			available, gpuFree, systemLimited := availableMemoryForLoad(ml.SystemInfo{FreeMemory: tt.systemFree}, tt.gpus)
+			available, gpuFree, systemLimited := availableMemoryForLoad(ml.SystemInfo{TotalMemory: tt.systemTotal, FreeMemory: tt.systemFree}, tt.gpus)
 			require.Equal(t, tt.wantAvailable, available)
 			require.Equal(t, tt.wantGPUFree, gpuFree)
 			require.Equal(t, tt.wantSystemLimited, systemLimited)
 		})
 	}
+}
+
+func TestSchedVRAMRecoveryRefreshesAfterUnload(t *testing.T) {
+	s := InitScheduler(t.Context())
+	r := &runnerRef{gpus: []ml.DeviceID{{Library: "CUDA"}}, discreteGPUs: true, vramSize: 4 << 30}
+	var sources []int
+	s.getGpuFn = func(_ context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
+		// A temporary drop in free memory must not count as recovery.
+		free := []uint64{2 << 30, 1 << 30, 6 << 30}[min(len(sources), 2)]
+		sources = append(sources, len(runners))
+		return []ml.DeviceInfo{{FreeMemory: free}}
+	}
+	<-s.waitForVRAMRecovery(r, []ml.FilteredRunnerDiscovery{r})
+	require.Equal(t, []int{1, 0, 0}, sources)
+}
+
+func TestSchedMetalMemoryRecovery(t *testing.T) {
+	s := InitScheduler(t.Context())
+	var reads atomic.Int32
+	s.getSystemInfoFn = func() ml.SystemInfo {
+		if reads.Add(1) == 1 {
+			return ml.SystemInfo{TotalMemory: 32 << 30}
+		}
+		return ml.SystemInfo{TotalMemory: 32 << 30, FreeMemory: 20 << 30}
+	}
+	r := &runnerRef{runner: manifest.RunnerLlamaCPP, gpus: []ml.DeviceID{{Library: "Metal"}}, vramSize: 18 << 30}
+	<-s.waitForVRAMRecovery(r, nil)
+	require.Equal(t, int32(2), reads.Load())
+
+	r.runner = manifest.RunnerMLX
+	<-s.waitForVRAMRecovery(r, nil)
+	require.Equal(t, int32(2), reads.Load())
 }
 
 func TestSelectLlamaServerPlacement(t *testing.T) {
@@ -1847,8 +1914,9 @@ func TestSelectLlamaServerPlacement(t *testing.T) {
 			wantGPUID:        "1",
 		},
 		{
-			name:          "explicit main gpu selects matching backend group",
-			predictedVRAM: 8 * format.GigaByte,
+			name:          "explicit main gpu selects matching backend group even with spread and partial offload",
+			schedSpread:   "1",
+			predictedVRAM: 32 * format.GigaByte,
 			gpus: []ml.DeviceInfo{
 				{DeviceID: ml.DeviceID{ID: "0", Library: "CUDA"}, FreeMemory: 10 * format.GigaByte},
 				{DeviceID: ml.DeviceID{ID: "0", Library: "ROCm"}, FreeMemory: 20 * format.GigaByte},
