@@ -2459,7 +2459,7 @@ func TestAppendMMProjArgs(t *testing.T) {
 			name:         "reservation leaves no memory for projector offload",
 			projectors:   []string{"model.gguf"},
 			opts:         defaultOpts,
-			gpus:         []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, BackendFreeMemory: 8 << 30, TotalMemory: 8 << 30}},
+			gpus:         []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, ReservedMemory: 8 << 30, TotalMemory: 8 << 30}},
 			mmprojMemory: 933 << 20,
 			modelLayers:  81,
 			want:         []string{"base", "--mmproj", "model.gguf", "--no-mmproj-offload"},
@@ -2680,22 +2680,26 @@ func TestMMProjFitTargetExtraEnvs(t *testing.T) {
 		launch.gpus[0].ReserveMemory(2 << 30)
 		assertFitTarget(t, launch.extraEnvsForStart(), defaultFitTargetMiB+6144)
 	})
-	t.Run("keeps memory used by other apps reserved at the minimum context", func(t *testing.T) {
+	t.Run("uses the native fit target on a partially occupied GPU", func(t *testing.T) {
 		launch := newLaunch(nil)
 		launch.projectors = nil
+		launch.config.FitContext = true
 		launch.gpus = []ml.DeviceInfo{
-			{DeviceID: ml.DeviceID{Library: "CUDA"}, FreeMemory: 5 << 30, BackendFreeMemory: 12 << 30},
+			{DeviceID: ml.DeviceID{Library: "CUDA"}, FreeMemory: 5 << 30, TotalMemory: 12 << 30},
 		}
-		assertFitTarget(t, launch.extraEnvsForStart(), defaultFitTargetMiB+7*1024)
+		if got, ok := launch.extraEnvsForStart()[llamaArgFitTargetEnv]; ok {
+			t.Fatalf("fit target = %q, want llama-server default", got)
+		}
 	})
 	t.Run("reserves memory in visible device order", func(t *testing.T) {
 		launch := newLaunch(nil)
 		launch.projectors = nil
 		launch.config.FitContext = true
 		launch.gpus = []ml.DeviceInfo{
-			{DeviceID: ml.DeviceID{Library: "CUDA", ID: "1"}, FreeMemory: 16 << 30, BackendFreeMemory: 24 << 30},
+			{DeviceID: ml.DeviceID{Library: "CUDA", ID: "1"}, FreeMemory: 24 << 30},
 			{DeviceID: ml.DeviceID{Library: "CUDA", ID: "0"}, FreeMemory: 24 << 30},
 		}
+		launch.gpus[0].ReserveMemory(8 << 30)
 		if got := launch.extraEnvsForStart()[llamaArgFitTargetEnv]; got != "9216,1024" {
 			t.Fatalf("per-device fit targets = %q, want 9216,1024", got)
 		}

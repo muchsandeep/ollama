@@ -860,7 +860,7 @@ func shouldDisableMMProjOffload(opts api.Options, gpus []ml.DeviceInfo, modelLay
 
 	for _, gpu := range gpus {
 		memory := gpu.FreeMemory
-		if memory == 0 && gpu.BackendFreeMemory > 0 {
+		if memory == 0 && gpu.ReservedMemory > 0 {
 			// Reservations exhausted this GPU. Its free memory is known.
 			return true, "limited-vram"
 		}
@@ -882,7 +882,7 @@ func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
 	// device when reservations differ, including on fixed-context retries.
 	reserved := make([]uint64, max(1, len(launch.gpus)))
 	for i, gpu := range launch.gpus {
-		reserved[i] = launch.hiddenMiB(gpu)
+		reserved[i] = launch.reservedMiB(gpu)
 	}
 	if slices.Min(reserved) == slices.Max(reserved) {
 		if pad+reserved[0] == defaultFitTargetMiB {
@@ -913,18 +913,14 @@ func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
 	return envs
 }
 
-// hiddenMiB returns the memory llama-server sees as free that the scheduler
-// has set aside. Round up so a partial MiB stays reserved.
-func (launch llamaServerLaunchConfig) hiddenMiB(gpu ml.DeviceInfo) uint64 {
-	reported := gpu.BackendFreeMemory
-	if gpu.Library == "Metal" && (launch.config.FitContext || reported > 0) {
+// Round up so a partial MiB stays reserved.
+func (launch llamaServerLaunchConfig) reservedMiB(gpu ml.DeviceInfo) uint64 {
+	reserved := gpu.ReservedMemory
+	if gpu.Library == "Metal" && (launch.config.FitContext || reserved > 0) {
 		// Metal reports only this process's allocations.
-		reported = gpu.TotalMemory
+		reserved = gpu.TotalMemory - min(gpu.TotalMemory, gpu.FreeMemory)
 	}
-	if reported <= gpu.FreeMemory {
-		return 0
-	}
-	return (reported - gpu.FreeMemory + bytesPerMiB - 1) / bytesPerMiB
+	return (reserved + bytesPerMiB - 1) / bytesPerMiB
 }
 
 // smallDraftMiB returns the size of a separate draft model that fits in the

@@ -35,7 +35,6 @@ type nativeProbeDevice struct {
 	IntegratedKnown     bool   `json:"integrated_known"`
 	TotalMemory         uint64 `json:"total_memory,omitempty"`
 	FreeMemory          uint64 `json:"free_memory,omitempty"`
-	UsedMemory          uint64 `json:"used_memory,omitempty"` // by all processes, if FreeMemory leaves them out
 	ComputeMajor        int    `json:"compute_major,omitempty"`
 	ComputeMinor        int    `json:"compute_minor,omitempty"`
 	CUDADriverMajor     int    `json:"cuda_driver_major,omitempty"`
@@ -46,29 +45,6 @@ type nativeProbeDevice struct {
 
 type nativeProbeResult struct {
 	Devices []nativeProbeDevice `json:"devices"`
-}
-
-type adapterMemory struct {
-	pciID, description string
-	used               uint64
-}
-
-// Prefer a physical adapter match. When the driver omits the PCI address,
-// keep the highest reading for cards with the same description.
-func (d nativeProbeDevice) adapterMemoryUsed(adapters []adapterMemory) uint64 {
-	if d.Integrated {
-		return 0
-	}
-	var fallback uint64
-	for _, a := range adapters {
-		if d.DeviceID != "" && strings.EqualFold(d.DeviceID, a.pciID) {
-			return a.used
-		}
-		if (d.DeviceID == "" || a.pciID == "") && d.Description != "" && d.Description == a.description {
-			fallback = max(fallback, a.used)
-		}
-	}
-	return fallback
 }
 
 type ggmlBackendDevCaps struct {

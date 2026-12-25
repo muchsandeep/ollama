@@ -636,13 +636,8 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			}
 
 			if req.numCtxAuto && len(loadGpus) > 0 {
-				var commit uint64
-				if runtime.GOOS == "windows" {
-					// Windows counts GPU memory against RAM plus the page file.
-					commit = systemInfo.FreeSwap
-				}
 				var canFit bool
-				loadGpus, canFit = limitFit(loadGpus, predictedForLoad, freeMemory, commit, systemLimited)
+				loadGpus, canFit = limitFit(loadGpus, predictedForLoad, freeMemory, systemLimited)
 				fitContext = fitContext && canFit
 			}
 
@@ -841,44 +836,25 @@ func (req *LlmRequest) canFitContext(f *gguf.Model) bool {
 	return req.numCtxAuto && !req.oomRetryAttempted && !explicitPartialGPUOffload(req.opts, f)
 }
 
-// limitFit applies shared memory and Windows commit limits to layer placement.
-// The returned bool says whether there's also room to grow the context.
-// A zero commit means the system has no separate allocation limit.
-func limitFit(gpus []ml.DeviceInfo, predicted, available, commit uint64, systemLimited bool) ([]ml.DeviceInfo, bool) {
-	var free uint64
-	var hidden bool
+// Leave fitting to llama-server unless the scheduler needs to reserve memory.
+func limitFit(gpus []ml.DeviceInfo, predicted, available uint64, systemLimited bool) ([]ml.DeviceInfo, bool) {
+	if len(gpus) == 1 && (systemLimited || gpus[0].Integrated && gpus[0].Library != "Metal") {
+		// Leave room for the CPU side of a shared-memory model.
+		gpu := gpus[0]
+		limit := available * 80 / 100
+		if gpu.Library != "Metal" {
+			available = limit
+		}
+		gpu.ReserveMemory(gpu.FreeMemory - available)
+		return []ml.DeviceInfo{gpu}, predicted <= limit
+	}
 	for _, gpu := range gpus {
-		free += gpu.FreeMemory
-		hidden = hidden || gpu.BackendFreeMemory > gpu.FreeMemory
-	}
-
-	limit := available - min(available, format.GibiByte) // llama-server leaves 1 GiB free
-	lower := len(gpus) == 1 && (systemLimited || gpus[0].Integrated && gpus[0].Library != "Metal")
-	if lower {
-		limit = available * 80 / 100
-		if gpus[0].Library != "Metal" {
-			available = limit // the CPU side of the model needs some too
+		if gpu.ReservedMemory > 0 {
+			// llama-server leaves 1 GiB free on top of OLLAMA_GPU_OVERHEAD.
+			return gpus, predicted <= available-min(available, format.GibiByte)
 		}
 	}
-	if commit > 0 && commit*80/100 < available {
-		available, lower = commit*80/100, true
-		limit = min(limit, available)
-	}
-
-	if !hidden && !lower {
-		return gpus, true
-	}
-	if lower && available < free {
-		// Split the budget in proportion to free memory. An equal deduction
-		// can exceed a busy GPU's free space and leave the group over budget.
-		fraction := float64(available) / float64(free)
-		gpus = slices.Clone(gpus)
-		for i, gpu := range gpus {
-			share := uint64(float64(gpu.FreeMemory) * fraction)
-			gpus[i].ReserveMemory(gpu.FreeMemory - share)
-		}
-	}
-	return gpus, predicted <= limit
+	return gpus, true
 }
 
 // chatModelLoadedLocked ignores embedding models: they are small, and

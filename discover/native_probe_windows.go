@@ -32,12 +32,6 @@ func runPlatformNativeProbe(ctx context.Context, libDirs []string) ([]nativeProb
 	default:
 	}
 
-	// Read this before the probes below, which use GPU memory themselves.
-	used, usedErr := gpuMemoryUsedWindows()
-	if usedErr != nil {
-		slog.Debug("unable to read the GPU memory other processes use", "error", usedErr)
-	}
-
 	ggmlDevices, ggmlErr := probeGGMLDevicesWindows(libDirs)
 	var cudaDevices []nativeProbeDevice
 	var cudaErr error
@@ -52,9 +46,6 @@ func runPlatformNativeProbe(ctx context.Context, libDirs []string) ([]nativeProb
 
 	devices := mergeNativeProbeDevices(mergeNativeProbeDevices(ggmlDevices, cudaDevices), rocmDevices)
 	if len(devices) > 0 {
-		for i := range devices {
-			devices[i].UsedMemory = devices[i].adapterMemoryUsed(used)
-		}
 		return devices, nil
 	}
 
